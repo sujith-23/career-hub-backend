@@ -519,6 +519,7 @@ _CHAT_WINDOW_SECONDS = 60
 _CHAT_MAX_REQUESTS = 30
 _STREAM_INDEX_CACHE: list[dict] | None = None
 _GROQ_CLIENT = None
+_CACHED_GROQ_MODELS: list[str] | None = None
 
 _STOPWORDS = {
     "hi", "hello", "hey", "namaste", "thanks", "thank", "you", "ok", "okay",
@@ -551,6 +552,37 @@ def _get_groq_client():
             logging.exception("Groq client initialization failed")
             return None, f"Groq init error ({type(e).__name__}): {e}"
     return _GROQ_CLIENT, None
+
+
+def _resolve_groq_models(client) -> list[str]:
+    global _CACHED_GROQ_MODELS
+    preferred = [
+        (os.getenv("GROQ_MODEL") or "").strip(),
+        "llama-3.1-8b-instant",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3-32b",
+    ]
+    preferred = [m for m in preferred if m]
+
+    if _CACHED_GROQ_MODELS is not None:
+        return _CACHED_GROQ_MODELS
+
+    try:
+        available_ids = {m.id for m in client.models.list().data}
+        chosen = [m for m in preferred if m in available_ids]
+        if not chosen:
+            chosen = [
+                mid for mid in sorted(available_ids)
+                if not any(skip in mid.lower() for skip in ("whisper", "guard", "tts", "playai"))
+            ]
+        if chosen:
+            _CACHED_GROQ_MODELS = chosen
+            return chosen
+    except Exception:
+        pass
+
+    return preferred
 
 
 def _chat_rate_limit(client_ip: str):
@@ -716,12 +748,12 @@ def student_career_chat(
             yield f"data: {json.dumps({'error': init_err})}\n\n"
         return StreamingResponse(init_error_stream(), media_type="text/event-stream")
 
-    model_name = "llama-3.3-70b-versatile"
+    chosen_models = _resolve_groq_models(client)
 
     try:
         career_context, suggested_paths = _chat_career_context(payload.message, db)
         institution_context = _chat_institution_context(payload.message, db)
-    except Exception as db_err:
+    except Exception:
         logging.exception("Chat context DB lookup failed")
         career_context, suggested_paths, institution_context = "", [], ""
 
@@ -754,23 +786,32 @@ Interactive Conversation Rules:
     messages.append({"role": "user", "content": payload.message})
 
     def event_stream():
-        try:
-            stream = client.chat.completions.create(
-                model=model_name,
-                messages=messages,
-                temperature=0.35,
-                frequency_penalty=0.5,
-                max_tokens=260,
-                stream=True,
-            )
-            for chunk in stream:
-                delta = chunk.choices[0].delta.content or ""
-                if delta:
-                    yield f"data: {json.dumps({'delta': delta})}\n\n"
+        last_err = None
+        for model_name in chosen_models:
+            try:
+                stream = client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    temperature=0.35,
+                    frequency_penalty=0.5,
+                    max_tokens=260,
+                    stream=True,
+                )
+                for chunk in stream:
+                    delta = chunk.choices[0].delta.content or ""
+                    if delta:
+                        yield f"data: {json.dumps({'delta': delta})}\n\n"
 
-            yield f"data: {json.dumps({'done': True, 'suggested_paths': suggested_paths})}\n\n"
-        except Exception as e:
-            logging.exception("Groq chatbot failed: %s: %s", type(e).__name__, str(e))
-            yield f"data: {json.dumps({'error': f'Groq API error ({type(e).__name__}): {str(e)}'})}\n\n"
+                yield f"data: {json.dumps({'done': True, 'suggested_paths': suggested_paths})}\n\n"
+                return
+            except Exception as e:
+                last_err = e
+                err_str = str(e).lower()
+                if "model_not_found" in err_str or "decommissioned" in err_str or "does not exist" in err_str:
+                    continue
+                break
+
+        logging.exception("Groq chatbot failed: %s: %s", type(last_err).__name__, str(last_err))
+        yield f"data: {json.dumps({'error': f'Groq API error ({type(last_err).__name__}): {str(last_err)}'})}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
