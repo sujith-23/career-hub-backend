@@ -487,7 +487,7 @@ def get_institution(institution_id: int, db: Session = Depends(get_db)):
     return institution
 
 
-# ---------- Public student career chatbot (High-Efficiency Groq Streaming) ----------
+# ---------- Public student career chatbot (Interactive & High-Efficiency) ----------
 
 class ChatHistoryMessage(BaseModel):
     role: Literal["user", "assistant"]
@@ -518,15 +518,14 @@ _STOPWORDS = {
 }
 
 _INSTANT_ANSWERS = {
-    "hi": "Hi! 👋 I'm Career Buddy. Tell me which subjects you enjoy (like Maths, Biology, Commerce, or Computers) or a career you're curious about, and I'll map out your best path after 10th!",
-    "hello": "Hello! 👋 Welcome to Career Vision Hub. Which subjects or career goals are you interested in after 10th class?",
-    "hey": "Hey there! 👋 Ask me about any stream after 10th (MPC, BiPC, MEC, CEC, HEC, Polytechnic, ITI), entrance exams, or colleges.",
+    "hi": "Hi! 👋 I'm Career Buddy. Which subjects do you enjoy most (like Maths, Science/Biology, Commerce, Computers, or hands-on technical work)?",
+    "hello": "Hello! 👋 Welcome to Career Vision Hub. Tell me what subjects or careers you're curious about after 10th class!",
+    "hey": "Hey there! 👋 What subjects do you enjoy most, or which career would you like to explore after 10th?",
     "namaste": "Namaste! 🙏 Ask me about streams after 10th, entrance exams, skills, or colleges in English or Telugu.",
 }
 
 
 def _get_groq_client():
-    """Reuse a single HTTP connection pool across chat requests."""
     global _GROQ_CLIENT
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
@@ -548,7 +547,6 @@ def _chat_rate_limit(client_ip: str):
 
 
 def _get_stream_index(db: Session) -> list[dict]:
-    """Build and cache a flat search index once in RAM."""
     global _STREAM_INDEX_CACHE
     if _STREAM_INDEX_CACHE is not None:
         return _STREAM_INDEX_CACHE
@@ -714,11 +712,11 @@ def student_career_chat(
 Interactive Conversation Rules:
 1. NEVER dump a list of all streams (HEC, MPC, BiPC, etc.) unless the student specifically asks "what are all the streams after 10th?".
 2. Never mention HEC unless the student asks about Arts, Humanities, History, Civics, or Civil Services.
-3. Keep every reply short, warm, and conversational (50–90 words max).
+3. Keep every reply short, warm, and conversational (50–100 words max).
 4. Act like a real mentor having a two-way chat:
    - Step 1 (Greeting / "I finished 10th"): Congratulate them warmly and ask 1 simple question about their favorite subjects (e.g., Maths, Science/Biology, Commerce, Computers, or hands-on technical work).
    - Step 2 (Student shares an interest or goal): Give 2–3 tailored post-10th options for THAT interest only, plus 2 key skills to start building.
-   - Step 3 (Always end with 1 interactive question): Ask a natural follow-up question (like "Would you prefer a 2-year Intermediate course or a 3-year practical Polytechnic diploma?" or "Want to see entrance exams or colleges for this?") to keep the conversation flowing.
+   - Step 3 (Always end with 1 interactive question): Ask a natural follow-up question to keep the conversation flowing.
 5. Never write "#/..." route hashes inside your reply text.
 
 {context_str}"""
