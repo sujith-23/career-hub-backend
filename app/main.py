@@ -1,21 +1,20 @@
-"""
-Career Vision Hub — Backend API
-Serves the career-path content (streams -> paths -> children) that used to be
-hardcoded in the frontend's `DATA` object, plus click-tracking and a
-student feedback/question endpoint.
-
-Run locally:
-    pip install -r requirements.txt
-    python app/seed.py        # one-time: load data/seed_data.json into SQLite
-    uvicorn app.main:app --reload
-
-Docs available at /docs once running.
-"""
-from fastapi import FastAPI, HTTPException, Depends
-from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.orm import Session
+import json
+import logging
+import os
+import re
+from collections import defaultdict, deque
 from datetime import datetime
+from pathlib import Path
+from time import monotonic
+from typing import Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from firebase_admin import auth
+from pydantic import BaseModel, Field
+from sqlalchemy import func
+from sqlalchemy.orm import Session
 
 from . import models, schemas
 from .database import SessionLocal, engine
@@ -29,15 +28,9 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# Allow the GitHub Pages frontend (and local dev) to call this API.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://127.0.0.1:5500",
-        "http://localhost:5500",
-        "https://career-vision-hub.onrender.com",
-    ],
-    allow_credentials=True,
+    allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -56,18 +49,15 @@ def root():
     return {"status": "ok", "service": "career-vision-hub-api"}
 
 
-# ---------- Content endpoints (replace the hardcoded DATA object) ----------
+# ---------- Content endpoints ----------
 
 @app.get("/api/streams", response_model=list[schemas.StreamSummary])
 def list_streams(db: Session = Depends(get_db)):
-    """Lightweight list for the hub screen: id, name, full, color, desc."""
-    streams = db.query(models.Stream).all()
-    return streams
+    return db.query(models.Stream).all()
 
 
 @app.get("/api/streams/{stream_id}", response_model=schemas.StreamDetail)
 def get_stream(stream_id: str, db: Session = Depends(get_db)):
-    """Full stream detail including all paths, matching the old DATA[streamId] shape."""
     stream = db.query(models.Stream).filter(models.Stream.id == stream_id).first()
     if not stream:
         raise HTTPException(status_code=404, detail="Stream not found")
@@ -76,11 +66,6 @@ def get_stream(stream_id: str, db: Session = Depends(get_db)):
 
 @app.get("/api/streams/full/all")
 def get_all_streams_full(db: Session = Depends(get_db)):
-    """
-    Returns every stream keyed by id, in the exact shape the old frontend
-    `DATA` object used (DATA[streamId] = {name, full, color, desc, paths}).
-    One call instead of 11 — this is what the frontend should fetch on load.
-    """
     streams = db.query(models.Stream).all()
     return {
         s.id: {
@@ -93,10 +78,8 @@ def get_all_streams_full(db: Session = Depends(get_db)):
         for s in streams
     }
 
-# ---------- Scholarship endpoints ----------
 
-import json
-from pathlib import Path
+# ---------- Scholarship endpoints ----------
 
 SCHOLARSHIPS_FILE = (
     Path(__file__).resolve().parent.parent
@@ -111,97 +94,58 @@ def list_scholarships(
     search: str | None = None,
     education_level: str | None = None,
 ):
-    """
-    Return scholarships from the master scholarship dataset.
-
-    Optional filters:
-      search            - searches scholarship name/provider
-      education_level  - filters by education level
-    """
-
     if not SCHOLARSHIPS_FILE.exists():
-        raise HTTPException(
-            status_code=500,
-            detail="Scholarship dataset not found",
-        )
+        raise HTTPException(status_code=500, detail="Scholarship dataset not found")
 
     try:
         with open(SCHOLARSHIPS_FILE, "r", encoding="utf-8") as f:
             scholarships = json.load(f)
     except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Unable to read scholarship dataset: {str(e)}",
-        )
+        raise HTTPException(status_code=500, detail=f"Unable to read scholarship dataset: {str(e)}")
 
     if not isinstance(scholarships, list):
-        raise HTTPException(
-            status_code=500,
-            detail="Scholarship dataset must contain a list",
-        )
+        raise HTTPException(status_code=500, detail="Scholarship dataset must contain a list")
 
     results = scholarships
 
     if search:
         search_lower = search.strip().lower()
-
         results = [
-            scholarship
-            for scholarship in results
-            if search_lower in scholarship.get("name", "").lower()
-            or search_lower in scholarship.get("provider", "").lower()
+            s for s in results
+            if search_lower in s.get("name", "").lower()
+            or search_lower in s.get("provider", "").lower()
         ]
 
     if education_level:
         level_lower = education_level.strip().lower()
-
         results = [
-            scholarship
-            for scholarship in results
-            if any(
-                level_lower in str(level).lower()
-                for level in scholarship.get("education_levels", [])
-            )
+            s for s in results
+            if any(level_lower in str(lvl).lower() for lvl in s.get("education_levels", []))
         ]
 
-    return {
-        "total": len(results),
-        "scholarships": results,
-    }
+    return {"total": len(results), "scholarships": results}
 
 
 @app.get("/api/scholarships/{scholarship_index}")
 def get_scholarship(scholarship_index: int):
-    """Return one scholarship by its zero-based index."""
-
     if not SCHOLARSHIPS_FILE.exists():
-        raise HTTPException(
-            status_code=500,
-            detail="Scholarship dataset not found",
-        )
+        raise HTTPException(status_code=500, detail="Scholarship dataset not found")
 
     try:
         with open(SCHOLARSHIPS_FILE, "r", encoding="utf-8") as f:
             scholarships = json.load(f)
     except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Unable to read scholarship dataset: {str(e)}",
-        )
+        raise HTTPException(status_code=500, detail=f"Unable to read scholarship dataset: {str(e)}")
 
     if not isinstance(scholarships, list):
-        raise HTTPException(
-            status_code=500,
-            detail="Scholarship dataset must contain a list",
-        )
+        raise HTTPException(status_code=500, detail="Scholarship dataset must contain a list")
 
     if scholarship_index < 0 or scholarship_index >= len(scholarships):
-        raise HTTPException(
-            status_code=404,
-            detail="Scholarship not found",
-        )
+        raise HTTPException(status_code=404, detail="Scholarship not found")
 
     return scholarships[scholarship_index]
+
+
 # ---------- Click / usage tracking ----------
 
 @app.post("/api/track", response_model=schemas.TrackEventOut)
@@ -210,12 +154,6 @@ def track_event(
     db: Session = Depends(get_db),
     user=Depends(get_current_user_optional),
 ):
-    """
-    Log which stream/path/node was clicked, for analytics.
-    If the student is logged in, their identity is recorded too (so Grama
-    Vaani can see which student showed interest in which path); if not
-    logged in, the click is still logged anonymously.
-    """
     row = models.ClickEvent(
         stream_id=event.stream_id,
         path_id=event.path_id,
@@ -230,15 +168,46 @@ def track_event(
     return row
 
 
+# ---------- Personalized career recommendations ----------
+
+@app.get("/api/recommendations")
+def get_recommendations(
+    db: Session = Depends(get_db),
+    user_id: str = Depends(get_current_user),
+):
+    rows = (
+        db.query(
+            models.ClickEvent.stream_id,
+            models.ClickEvent.path_id,
+            func.count(models.ClickEvent.id).label("clicks"),
+        )
+        .filter(models.ClickEvent.user_id == user_id)
+        .group_by(models.ClickEvent.stream_id, models.ClickEvent.path_id)
+        .order_by(func.count(models.ClickEvent.id).desc())
+        .limit(5)
+        .all()
+    )
+
+    if not rows:
+        return []
+
+    max_clicks = max(row.clicks for row in rows)
+    return [
+        {
+            "stream_id": row.stream_id,
+            "path_id": row.path_id,
+            "match": round((row.clicks / max_clicks) * 100),
+        }
+        for row in rows
+    ]
+
+
 @app.get("/api/analytics/popular", response_model=list[schemas.PopularItem])
 def popular_items(
     limit: int = 10,
     db: Session = Depends(get_db),
     _admin=Depends(require_admin),
 ):
-    """Most-clicked streams (aggregated, anonymous) — safe for any logged-in user to see."""
-    from sqlalchemy import func
-
     results = (
         db.query(
             models.ClickEvent.stream_id,
@@ -254,15 +223,6 @@ def popular_items(
 
 @app.get("/api/analytics/students")
 def student_interest(db: Session = Depends(get_db), _admin=Depends(require_admin)):
-    """
-    ADMIN ONLY (email must be in the ADMIN_EMAILS env var).
-    Shows which logged-in student explored which stream/path, and how many
-    times — i.e. real per-student interest data, not just aggregated counts.
-    Anonymous (not-logged-in) clicks are excluded here since there's no
-    student to attribute them to.
-    """
-    from sqlalchemy import func
-
     rows = (
         db.query(
             models.ClickEvent.user_email,
@@ -288,223 +248,8 @@ def student_interest(db: Session = Depends(get_db), _admin=Depends(require_admin
 
     return by_student
 
-# ---------- Personalized recommendations ----------
 
-# ---------- Personalized recommendations ----------
-
-# ---------- Personalized recommendations ----------
-
-@app.get("/api/recommendations")
-def personalized_recommendations(
-    db: Session = Depends(get_db),
-    user=Depends(get_current_user_optional),
-):
-    if not user:
-        return []
-
-    user_id = user.get("uid")
-
-    if not user_id:
-        return []
-
-    from sqlalchemy import func
-
-    # =========================================================
-    # 1. GET ONLY THIS USER'S CLICK HISTORY
-    # =========================================================
-
-    history = (
-        db.query(
-            models.ClickEvent.stream_id,
-            models.ClickEvent.path_id,
-            models.ClickEvent.node_id,
-            func.count(models.ClickEvent.id).label("clicks"),
-            func.max(models.ClickEvent.created_at).label("last_seen"),
-        )
-        .filter(
-            models.ClickEvent.user_id == user_id
-        )
-        .group_by(
-            models.ClickEvent.stream_id,
-            models.ClickEvent.path_id,
-            models.ClickEvent.node_id,
-        )
-        .order_by(
-            func.count(models.ClickEvent.id).desc()
-        )
-        .all()
-    )
-
-    if not history:
-        return []
-
-    # =========================================================
-    # 2. LOAD STREAM DATA
-    # =========================================================
-
-    streams = db.query(models.Stream).all()
-
-    # =========================================================
-    # 3. BUILD LOOKUP FOR COURSE / CAREER NAMES
-    # =========================================================
-
-    node_lookup = {}
-
-    def collect_nodes(
-        stream_id,
-        paths,
-        parent_path=None,
-    ):
-        if not isinstance(paths, dict):
-            return
-
-        for item_id, item in paths.items():
-
-            if not isinstance(item, dict):
-                continue
-
-            current_path = parent_path or item_id
-
-            node_lookup[
-                (
-                    stream_id,
-                    current_path,
-                    item_id,
-                )
-            ] = {
-                "name": item.get(
-                    "name",
-                    item_id,
-                ),
-                "desc": item.get(
-                    "desc",
-                    "Explore this career path.",
-                ),
-            }
-
-            children = item.get("children")
-
-            if children:
-                collect_nodes(
-                    stream_id,
-                    children,
-                    current_path,
-                )
-
-    for stream in streams:
-        collect_nodes(
-            stream.id,
-            stream.paths,
-        )
-
-    # =========================================================
-    # 4. BUILD RECOMMENDATIONS FROM MOST-CLICKED ITEMS
-    # =========================================================
-
-    recommendations = []
-
-    for row in history:
-
-        if not row.stream_id:
-            continue
-
-        clicks = int(row.clicks or 0)
-
-        if clicks <= 0:
-            continue
-
-        key = (
-            row.stream_id,
-            row.path_id,
-            row.node_id,
-        )
-
-        info = node_lookup.get(key)
-
-        # If exact lookup isn't available, use node_id
-        # as the display name.
-        if info:
-            name = info["name"]
-            desc = info["desc"]
-        else:
-            name = row.node_id or row.path_id or row.stream_id
-            desc = "Explore this career path."
-
-        recommendations.append({
-            "stream_id": row.stream_id,
-            "path_id": row.path_id,
-            "node_id": row.node_id,
-            "name": name,
-            "desc": desc,
-            "clicks": clicks,
-            "score": clicks,
-        })
-
-    # =========================================================
-    # 5. SORT BY HIGHEST CLICKS
-    # =========================================================
-
-    recommendations.sort(
-        key=lambda item: (
-            item["clicks"],
-            item["name"],
-        ),
-        reverse=True,
-    )
-
-    # =========================================================
-    # 6. SHOW TOP 3
-    # =========================================================
-
-    recommendations = recommendations[:3]
-
-    if not recommendations:
-        return []
-
-    # =========================================================
-    # 7. CALCULATE MATCH %
-    # =========================================================
-
-    max_clicks = max(
-        item["clicks"]
-        for item in recommendations
-    )
-
-    min_clicks = min(
-        item["clicks"]
-        for item in recommendations
-    )
-
-    for item in recommendations:
-
-        clicks = item["clicks"]
-
-        if max_clicks == min_clicks:
-
-            match = 90
-
-        else:
-
-            ratio = (
-                (clicks - min_clicks)
-                / (max_clicks - min_clicks)
-            )
-
-            match = round(
-                80 + (ratio * 19)
-            )
-
-        item["match"] = match
-
-        item["path"] = (
-            f"#/{item['stream_id']}/"
-            f"{item['path_id']}/"
-            f"{item['node_id']}"
-        )
-
-    return recommendations
-
-# ---------- Student feedback / "ask a mentor" ----------
+# ---------- Student feedback ----------
 
 @app.post("/api/feedback", response_model=schemas.FeedbackOut)
 def submit_feedback(item: schemas.FeedbackIn, db: Session = Depends(get_db)):
@@ -522,11 +267,10 @@ def submit_feedback(item: schemas.FeedbackIn, db: Session = Depends(get_db)):
 
 @app.get("/api/feedback", response_model=list[schemas.FeedbackOut])
 def list_feedback(db: Session = Depends(get_db)):
-    """Simple admin-facing list (add auth before exposing this publicly)."""
     return db.query(models.Feedback).order_by(models.Feedback.created_at.desc()).all()
 
 
-# ---------- Saved paths (requires login) ----------
+# ---------- Saved paths ----------
 
 @app.post("/api/saved-paths", response_model=schemas.SavedPathOut)
 def save_path(
@@ -534,8 +278,6 @@ def save_path(
     db: Session = Depends(get_db),
     user_id: str = Depends(get_current_user),
 ):
-    
-    """Bookmark a career path for the logged-in student."""
     row = models.SavedPath(
         user_id=user_id,
         stream_id=item.stream_id,
@@ -548,12 +290,13 @@ def save_path(
     db.commit()
     db.refresh(row)
     return row
+
+
 @app.get("/api/saved-paths", response_model=list[schemas.SavedPathOut])
 def list_saved_paths(
     db: Session = Depends(get_db),
     user_id: str = Depends(get_current_user),
 ):
-    """Return saved career paths for the logged-in student."""
     return (
         db.query(models.SavedPath)
         .filter(models.SavedPath.user_id == user_id)
@@ -567,30 +310,18 @@ def admin_saved_paths(
     db: Session = Depends(get_db),
     _admin=Depends(require_admin),
 ):
-    """
-    ADMIN ONLY.
-    Returns saved career paths grouped by student email.
-    """
-
     rows = (
         db.query(models.SavedPath)
-        .order_by(
-            models.SavedPath.user_id,
-            models.SavedPath.created_at.desc()
-        )
+        .order_by(models.SavedPath.user_id, models.SavedPath.created_at.desc())
         .all()
     )
 
     by_student = {}
-
     for row in rows:
-
-        # Convert Firebase UID to student email
         try:
             firebase_user = auth.get_user(row.user_id)
             student_email = firebase_user.email or row.user_id
         except Exception:
-            # If Firebase user cannot be found, keep UID
             student_email = row.user_id
 
         by_student.setdefault(student_email, []).append({
@@ -599,13 +330,11 @@ def admin_saved_paths(
             "path_id": row.path_id,
             "node_id": row.node_id,
             "label": row.label,
-            "created_at": (
-                row.created_at.isoformat()
-                if row.created_at else None
-            ),
+            "created_at": row.created_at.isoformat() if row.created_at else None,
         })
 
     return by_student
+
 
 @app.delete("/api/saved-paths/{saved_id}")
 def delete_saved_path(
@@ -623,6 +352,8 @@ def delete_saved_path(
     db.delete(row)
     db.commit()
     return {"deleted": saved_id}
+
+
 # ---------- Student Profile ----------
 
 @app.get("/api/profile", response_model=schemas.StudentProfileOut)
@@ -630,8 +361,6 @@ def get_profile(
     db: Session = Depends(get_db),
     user_id: str = Depends(get_current_user),
 ):
-    """Return the profile of the currently logged-in student."""
-
     row = (
         db.query(models.StudentProfile)
         .filter(models.StudentProfile.user_id == user_id)
@@ -639,7 +368,6 @@ def get_profile(
     )
 
     if not row:
-        # Create a profile automatically for a new logged-in student
         try:
             firebase_user = auth.get_user(user_id)
             email = firebase_user.email
@@ -651,7 +379,6 @@ def get_profile(
             email=email,
             created_at=datetime.utcnow(),
         )
-
         db.add(row)
         db.commit()
         db.refresh(row)
@@ -665,8 +392,6 @@ def update_profile(
     db: Session = Depends(get_db),
     user_id: str = Depends(get_current_user),
 ):
-    """Update the currently logged-in student's profile."""
-
     row = (
         db.query(models.StudentProfile)
         .filter(models.StudentProfile.user_id == user_id)
@@ -685,57 +410,25 @@ def update_profile(
             email=email,
             created_at=datetime.utcnow(),
         )
-
         db.add(row)
 
-    # Update profile fields
     row.name = item.name
     row.phone = item.phone
-    row.school_name = item.school_name
-    row.location = item.location
-    row.marks = item.marks
-    row.photo_url = item.photo_url
+    if hasattr(item, "school_name") and hasattr(row, "school_name"):
+        row.school_name = item.school_name
+    if hasattr(item, "location") and hasattr(row, "location"):
+        row.location = item.location
+    if hasattr(item, "marks") and hasattr(row, "marks"):
+        row.marks = item.marks
 
     db.commit()
     db.refresh(row)
-
     return row
+
 
 # ---------- Education Finder ----------
 
-# ---------- Admin - Student Data ----------
-
-@app.get("/api/admin/students")
-def get_all_students(
-    db: Session = Depends(get_db),
-    user_id: str = Depends(get_current_user),
-):
-    """Return all student profiles for the admin dashboard."""
-
-    # TODO: Replace this with your actual admin Firebase UID
-    ADMIN_UID = "mdOmkSdMU3MMYoQ8W4qpZflrJoO2"
-
-    if user_id != ADMIN_UID:
-        raise HTTPException(
-            status_code=403,
-            detail="Admin access required",
-        )
-
-    students = (
-        db.query(models.StudentProfile)
-        .order_by(models.StudentProfile.created_at.desc())
-        .all()
-    )
-
-    return {
-        "total": len(students),
-        "students": students,
-    }
-
-@app.get(
-    "/api/institutions",
-    response_model=schemas.InstitutionListOut
-)
+@app.get("/api/institutions", response_model=schemas.InstitutionListOut)
 def list_institutions(
     search: str | None = None,
     state: str | None = None,
@@ -747,54 +440,28 @@ def list_institutions(
     limit: int = 20,
     db: Session = Depends(get_db),
 ):
-    """Search and paginate educational institutions across India."""
-
     page = max(page, 1)
     limit = min(max(limit, 1), 100)
 
     query = db.query(models.Institution)
 
     if search:
-        query = query.filter(
-            models.Institution.name.ilike(f"%{search}%")
-        )
-
+        query = query.filter(models.Institution.name.ilike(f"%{search}%"))
     if state:
-        query = query.filter(
-            models.Institution.state.ilike(f"%{state}%")
-        )
-
+        query = query.filter(models.Institution.state.ilike(f"%{state}%"))
     if district:
-        query = query.filter(
-            models.Institution.district.ilike(f"%{district}%")
-        )
-
-        if institution_type:
-            query = query.filter(
-                models.Institution.institution_type.ilike(
-                    f"%{institution_type}%"
-                )
-            )
-
+        query = query.filter(models.Institution.district.ilike(f"%{district}%"))
+    if institution_type:
+        query = query.filter(models.Institution.institution_type.ilike(f"%{institution_type}%"))
     if university:
-        query = query.filter(
-            models.Institution.university.ilike(
-                f"%{university}%"
-            )
-        )
-
+        query = query.filter(models.Institution.university.ilike(f"%{university}%"))
     if level:
-        query = query.filter(
-            models.Institution.level.ilike(f"%{level}%")
-        )
+        query = query.filter(models.Institution.level.ilike(f"%{level}%"))
 
     total = query.count()
-
     offset = (page - 1) * limit
-
     items = (
-        query
-        .order_by(models.Institution.name.asc())
+        query.order_by(models.Institution.name.asc())
         .offset(offset)
         .limit(limit)
         .all()
@@ -807,26 +474,278 @@ def list_institutions(
         "items": items,
     }
 
-@app.get(
-    "/api/institutions/{institution_id}",
-    response_model=schemas.InstitutionOut
-)
-def get_institution(
-    institution_id: int,
-    db: Session = Depends(get_db),
-):
-    """Return details for one educational institution."""
 
+@app.get("/api/institutions/{institution_id}", response_model=schemas.InstitutionOut)
+def get_institution(institution_id: int, db: Session = Depends(get_db)):
     institution = (
         db.query(models.Institution)
         .filter(models.Institution.id == institution_id)
         .first()
     )
-
     if not institution:
-        raise HTTPException(
-            status_code=404,
-            detail="Institution not found"
-        )
-
+        raise HTTPException(status_code=404, detail="Institution not found")
     return institution
+
+
+# ---------- Public student career chatbot (High-Efficiency Groq Streaming) ----------
+
+class ChatHistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=1200)
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=800)
+    language: Literal["auto", "english", "telugu"] = "auto"
+    student_level: Literal["10th", "intermediate", "not_specified"] = "10th"
+    history: list[ChatHistoryMessage] = Field(default_factory=list, max_length=4)
+
+
+_CHAT_REQUESTS = defaultdict(deque)
+_CHAT_WINDOW_SECONDS = 60
+_CHAT_MAX_REQUESTS = 30
+_STREAM_INDEX_CACHE: list[dict] | None = None
+_GROQ_CLIENT = None
+
+_STOPWORDS = {
+    "hi", "hello", "hey", "namaste", "thanks", "thank", "you", "ok", "okay",
+    "what", "which", "after", "10th", "class", "grade", "course", "courses",
+    "career", "careers", "best", "good", "tell", "about", "with", "completed",
+    "without", "should", "choose", "want", "became", "become", "like", "from",
+    "have", "need", "skills", "sills", "stream", "streams", "details", "please",
+    "full", "form", "meaning", "explain", "guide", "help", "meant", "demand", "now",
+    "required", "for", "the", "and", "how", "can", "to", "is", "are", "in", "of"
+}
+
+_INSTANT_ANSWERS = {
+    "hi": "Hi! 👋 I'm Career Buddy. Tell me which subjects you enjoy (like Maths, Biology, Commerce, or Computers) or a career you're curious about, and I'll map out your best path after 10th!",
+    "hello": "Hello! 👋 Welcome to Career Vision Hub. Which subjects or career goals are you interested in after 10th class?",
+    "hey": "Hey there! 👋 Ask me about any stream after 10th (MPC, BiPC, MEC, CEC, HEC, Polytechnic, ITI), entrance exams, or colleges.",
+    "namaste": "Namaste! 🙏 Ask me about streams after 10th, entrance exams, skills, or colleges in English or Telugu.",
+}
+
+
+def _get_groq_client():
+    """Reuse a single HTTP connection pool across chat requests."""
+    global _GROQ_CLIENT
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=503, detail="GROQ_API_KEY is not set on the server.")
+    if _GROQ_CLIENT is None:
+        from groq import Groq
+        _GROQ_CLIENT = Groq(api_key=api_key, timeout=15.0, max_retries=1)
+    return _GROQ_CLIENT
+
+
+def _chat_rate_limit(client_ip: str):
+    now = monotonic()
+    bucket = _CHAT_REQUESTS[client_ip]
+    while bucket and now - bucket[0] > _CHAT_WINDOW_SECONDS:
+        bucket.popleft()
+    if len(bucket) >= _CHAT_MAX_REQUESTS:
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a few seconds.")
+    bucket.append(now)
+
+
+def _get_stream_index(db: Session) -> list[dict]:
+    """Build and cache a flat search index once in RAM."""
+    global _STREAM_INDEX_CACHE
+    if _STREAM_INDEX_CACHE is not None:
+        return _STREAM_INDEX_CACHE
+
+    index = []
+    streams = db.query(models.Stream).all()
+
+    def walk(stream_id: str, stream_name: str, node: dict, path_parts: list[str], trail: list[str]):
+        if not isinstance(node, dict):
+            return
+        name = node.get("name", path_parts[-1] if path_parts else stream_name)
+        current_trail = trail + [name]
+        children = node.get("children")
+
+        if isinstance(children, dict) and children:
+            for cid, child in children.items():
+                walk(stream_id, stream_name, child, path_parts + [cid], current_trail)
+            return
+
+        index.append({
+            "stream_id": stream_id,
+            "hash": "#/" + "/".join([stream_id] + path_parts),
+            "label": " → ".join(current_trail),
+            "name_lower": name.lower(),
+            "roles_lower": " ".join(node.get("jobRoles", [])).lower(),
+            "desc": node.get("desc", ""),
+            "entrance": node.get("entrance", ""),
+            "roles": node.get("jobRoles", [])[:3],
+            "skills": node.get("skills", [])[:4],
+        })
+
+    for s in streams:
+        index.append({
+            "stream_id": s.id,
+            "hash": f"#/{s.id}",
+            "label": f"{s.name} — {s.full}",
+            "name_lower": f"{s.name} {s.full}".lower(),
+            "roles_lower": "",
+            "desc": s.desc or "",
+            "entrance": "",
+            "roles": [],
+            "skills": [],
+        })
+        for pid, pnode in (s.paths or {}).items():
+            walk(s.id, s.name, pnode, [pid], [s.name])
+
+    _STREAM_INDEX_CACHE = index
+    return index
+
+
+def _chat_career_context(message: str, db: Session) -> tuple[str, list[dict]]:
+    raw_tokens = re.findall(r"[a-z0-9]+", message.lower())
+    tokens = [
+        w for w in raw_tokens
+        if (len(w) >= 3 or w in {"ai", "ml", "it", "ca"}) and w not in _STOPWORDS
+    ]
+    if not tokens:
+        return "", []
+
+    scored = []
+    for item in _get_stream_index(db):
+        score = 0
+        for tok in tokens:
+            pattern = rf"\b{re.escape(tok)}\b"
+            if tok == item["stream_id"] or re.search(pattern, item["name_lower"]):
+                score += 6
+            elif item["roles_lower"] and re.search(pattern, item["roles_lower"]):
+                score += 4
+        if score >= 4:
+            scored.append((score, item))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+
+    seen = set()
+    lines = []
+    chips = []
+    for _, item in scored:
+        if item["hash"] in seen:
+            continue
+        seen.add(item["hash"])
+
+        part = f"• {item['label']}: {item['desc']}"
+        if item["entrance"]:
+            part += f" | Exam: {item['entrance']}"
+        if item["roles"]:
+            part += f" | Roles: {', '.join(item['roles'])}"
+        if item["skills"]:
+            part += f" | Skills: {', '.join(item['skills'])}"
+        lines.append(part)
+        chips.append({"label": item["label"], "hash": item["hash"]})
+
+        if len(lines) >= 2:
+            break
+
+    if not lines:
+        return "", []
+
+    return "CATALOG FACTS:\n" + "\n".join(lines), chips
+
+
+def _chat_institution_context(message: str, db: Session) -> str:
+    text = message.lower()
+    if not any(k in text for k in ("college", "colleges", "university", "institution", "polytechnic", "iti", "కళాశాల", "కాలేజీ")):
+        return ""
+
+    district_match = re.search(r"\b(?:in|from|near)\s+([a-z][a-z .'-]*?)\s+district\b", text, re.IGNORECASE)
+    district = district_match.group(1).strip() if district_match else None
+    state = "Andhra Pradesh" if "andhra pradesh" in text else ("Telangana" if "telangana" in text else None)
+
+    if not district and not state:
+        return ""
+
+    query = db.query(models.Institution)
+    if district:
+        query = query.filter(models.Institution.district.ilike(f"%{district}%"))
+    if state:
+        query = query.filter(models.Institution.state.ilike(f"%{state}%"))
+    if "college" in text:
+        query = query.filter(models.Institution.institution_type.ilike("%college%"))
+
+    rows = query.order_by(models.Institution.name.asc()).limit(5).all()
+    if not rows:
+        return "No matching colleges found in database for that location."
+
+    return "VERIFIED COLLEGES:\n" + "\n".join(
+        f"{i}. {r.name} ({r.district or 'N/A'}, {r.state})" + (f" - {r.website}" if r.website else "")
+        for i, r in enumerate(rows, 1)
+    )
+
+
+@app.post("/api/chat")
+def student_career_chat(
+    payload: ChatRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    client_ip = request.client.host if request.client else "unknown"
+    _chat_rate_limit(client_ip)
+
+    cleaned = re.sub(r"[^\w\s]", "", payload.message.strip().lower())
+    if cleaned in _INSTANT_ANSWERS and payload.language != "telugu":
+        def instant_stream():
+            yield f"data: {json.dumps({'delta': _INSTANT_ANSWERS[cleaned]})}\n\n"
+            yield f"data: {json.dumps({'done': True, 'suggested_paths': []})}\n\n"
+        return StreamingResponse(instant_stream(), media_type="text/event-stream")
+
+    client = _get_groq_client()
+    model_name = "llama-3.3-70b-versatile"
+
+    career_context, suggested_paths = _chat_career_context(payload.message, db)
+    institution_context = _chat_institution_context(payload.message, db)
+    context_str = "\n\n".join(p for p in (career_context, institution_context) if p)
+
+    lang_rule = {
+        "english": "Reply in crisp, friendly English.",
+        "telugu": "Reply in natural Telugu script (keep technical terms like B.Tech, MPC, AI, Python in English).",
+        "auto": "Match the student's language (English or Telugu)."
+    }[payload.language]
+
+    system_prompt = f"""You are Career Buddy, a friendly, interactive career coach for {payload.student_level} students in India (AP & Telangana).
+{lang_rule}
+
+Interactive Conversation Rules:
+1. NEVER dump a list of all streams (HEC, MPC, BiPC, etc.) unless the student specifically asks "what are all the streams after 10th?".
+2. Never mention HEC unless the student asks about Arts, Humanities, History, Civics, or Civil Services.
+3. Keep every reply short, warm, and conversational (50–90 words max).
+4. Act like a real mentor having a two-way chat:
+   - Step 1 (Greeting / "I finished 10th"): Congratulate them warmly and ask 1 simple question about their favorite subjects (e.g., Maths, Science/Biology, Commerce, Computers, or hands-on technical work).
+   - Step 2 (Student shares an interest or goal): Give 2–3 tailored post-10th options for THAT interest only, plus 2 key skills to start building.
+   - Step 3 (Always end with 1 interactive question): Ask a natural follow-up question (like "Would you prefer a 2-year Intermediate course or a 3-year practical Polytechnic diploma?" or "Want to see entrance exams or colleges for this?") to keep the conversation flowing.
+5. Never write "#/..." route hashes inside your reply text.
+
+{context_str}"""
+
+    messages = [{"role": "system", "content": system_prompt}]
+    for item in payload.history[-2:]:
+        messages.append({"role": item.role, "content": item.content[:400]})
+    messages.append({"role": "user", "content": payload.message})
+
+    def event_stream():
+        try:
+            stream = client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                temperature=0.35,
+                frequency_penalty=0.5,
+                max_tokens=260,
+                stream=True,
+            )
+            for chunk in stream:
+                delta = chunk.choices[0].delta.content or ""
+                if delta:
+                    yield f"data: {json.dumps({'delta': delta})}\n\n"
+
+            yield f"data: {json.dumps({'done': True, 'suggested_paths': suggested_paths})}\n\n"
+        except Exception as e:
+            logging.exception("Groq chatbot failed: %s: %s", type(e).__name__, str(e))
+            yield f"data: {json.dumps({'error': 'Career AI could not respond right now. Please try again.'})}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
