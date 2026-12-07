@@ -426,6 +426,19 @@ def update_profile(
     return row
 
 
+@app.get("/api/admin/students")
+def admin_list_students(
+    db: Session = Depends(get_db),
+    _admin=Depends(require_admin),
+):
+    rows = (
+        db.query(models.StudentProfile)
+        .order_by(models.StudentProfile.created_at.desc())
+        .all()
+    )
+    return {"students": rows}
+
+
 # ---------- Education Finder ----------
 
 @app.get("/api/institutions", response_model=schemas.InstitutionListOut)
@@ -487,7 +500,7 @@ def get_institution(institution_id: int, db: Session = Depends(get_db)):
     return institution
 
 
-# ---------- Public student career chatbot (Interactive & High-Efficiency) ----------
+# ---------- Public student career chatbot (Hardened SSE Streaming) ----------
 
 class ChatHistoryMessage(BaseModel):
     role: Literal["user", "assistant"]
@@ -527,13 +540,17 @@ _INSTANT_ANSWERS = {
 
 def _get_groq_client():
     global _GROQ_CLIENT
-    api_key = os.getenv("GROQ_API_KEY")
+    api_key = (os.getenv("GROQ_API_KEY") or "").strip()
     if not api_key:
-        raise HTTPException(status_code=503, detail="GROQ_API_KEY is not set on the server.")
+        return None, "GROQ_API_KEY is missing or empty in Render Environment."
     if _GROQ_CLIENT is None:
-        from groq import Groq
-        _GROQ_CLIENT = Groq(api_key=api_key, timeout=15.0, max_retries=1)
-    return _GROQ_CLIENT
+        try:
+            from groq import Groq
+            _GROQ_CLIENT = Groq(api_key=api_key, timeout=25.0, max_retries=1)
+        except Exception as e:
+            logging.exception("Groq client initialization failed")
+            return None, f"Groq init error ({type(e).__name__}): {e}"
+    return _GROQ_CLIENT, None
 
 
 def _chat_rate_limit(client_ip: str):
@@ -693,11 +710,21 @@ def student_career_chat(
             yield f"data: {json.dumps({'done': True, 'suggested_paths': []})}\n\n"
         return StreamingResponse(instant_stream(), media_type="text/event-stream")
 
-    client = _get_groq_client()
+    client, init_err = _get_groq_client()
+    if init_err:
+        def init_error_stream():
+            yield f"data: {json.dumps({'error': init_err})}\n\n"
+        return StreamingResponse(init_error_stream(), media_type="text/event-stream")
+
     model_name = "llama-3.3-70b-versatile"
 
-    career_context, suggested_paths = _chat_career_context(payload.message, db)
-    institution_context = _chat_institution_context(payload.message, db)
+    try:
+        career_context, suggested_paths = _chat_career_context(payload.message, db)
+        institution_context = _chat_institution_context(payload.message, db)
+    except Exception as db_err:
+        logging.exception("Chat context DB lookup failed")
+        career_context, suggested_paths, institution_context = "", [], ""
+
     context_str = "\n\n".join(p for p in (career_context, institution_context) if p)
 
     lang_rule = {
@@ -744,6 +771,6 @@ Interactive Conversation Rules:
             yield f"data: {json.dumps({'done': True, 'suggested_paths': suggested_paths})}\n\n"
         except Exception as e:
             logging.exception("Groq chatbot failed: %s: %s", type(e).__name__, str(e))
-            yield f"data: {json.dumps({'error': 'Career AI could not respond right now. Please try again.'})}\n\n"
+            yield f"data: {json.dumps({'error': f'Groq API error ({type(e).__name__}): {str(e)}'})}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
